@@ -218,25 +218,34 @@ html, body {
 
 .main {
   display: grid;
-  grid-template-columns: minmax(360px, 1.05fr) minmax(300px, 0.75fr) minmax(360px, 1fr);
+  grid-template-columns: minmax(340px, 0.8fr) minmax(460px, 1.2fr);
   gap: 1px;
   background: var(--border);
   min-height: 0;
 }
 
-@media (max-width: 1100px) {
+@media (max-width: 800px) {
   .main {
     grid-template-columns: 1fr;
-    grid-template-rows: minmax(360px, 1fr) minmax(280px, 0.8fr) minmax(320px, 1fr);
+    grid-template-rows: minmax(500px, 1fr) minmax(320px, 1fr);
+    overflow: auto;
   }
 }
 
 /* -------- Editor pane -------- */
+.left-pane {
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) minmax(0, 0.8fr);
+  gap: 1px;
+  min-width: 0;
+  min-height: 0;
+}
 .editor-pane {
   display: flex;
   flex-direction: column;
   background: var(--bg-elev);
   min-height: 0;
+  min-width: 0;
 }
 .editor-toolbar {
   display: flex;
@@ -913,7 +922,7 @@ html, body {
   align-items: center;
   flex-wrap: wrap;
 }
-.level-chips, .view-switch { display: flex; gap: 4px; }
+.level-chips, .view-switch, .view-tabs { display: flex; gap: 4px; }
 .view-switch { padding-right: 10px; border-right: 1px solid var(--border); }
 /* on a narrow pane the controls wrap below the Logs | Listings switch */
 .toolbar-group { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; flex: 1 1 260px; min-width: 0; }
@@ -1036,12 +1045,16 @@ html, body {
 }
 .eval-row {
   display: grid;
-  grid-template-columns: 112px minmax(50px, 0.7fr) minmax(0, 2.4fr) minmax(48px, 0.6fr) 44px 112px;
-  grid-template-areas: "time item title price rating stage";
+  grid-template-columns: 24px 112px minmax(50px, 0.7fr) minmax(0, 2.4fr) minmax(48px, 0.6fr) 44px 112px;
+  grid-template-areas: "flag time item title price rating stage";
   gap: 8px;
   padding: 5px 12px;
   align-items: start;
   border-bottom: 1px solid var(--border);
+}
+.listings.ranking .eval-row {
+  grid-template-columns: 24px 100px 112px minmax(50px, 0.7fr) minmax(0, 2.4fr) minmax(48px, 0.6fr) 44px 112px;
+  grid-template-areas: "flag rank time item title price rating stage";
 }
 .eval-row:hover:not(.eval-head) { background: var(--bg-elev-2); }
 .eval-head {
@@ -1053,12 +1066,13 @@ html, body {
   font-size: 11px;
   font-weight: 600;
 }
-.eval-head > :nth-child(1) { grid-area: time; }
-.eval-head > :nth-child(2) { grid-area: item; }
-.eval-head > :nth-child(3) { grid-area: title; }
-.eval-head > :nth-child(4) { grid-area: price; }
-.eval-head > :nth-child(5) { grid-area: rating; }
-.eval-head > :nth-child(6) { grid-area: stage; }
+.eval-head > :nth-child(1) { grid-area: flag; }
+.eval-head > :nth-child(2) { grid-area: time; }
+.eval-head > :nth-child(3) { grid-area: item; }
+.eval-head > :nth-child(4) { grid-area: title; }
+.eval-head > :nth-child(5) { grid-area: price; }
+.eval-head > :nth-child(6) { grid-area: rating; }
+.eval-head > :nth-child(7) { grid-area: stage; }
 .eval-sort {
   background: none;
   border: none;
@@ -1069,19 +1083,26 @@ html, body {
   cursor: pointer;
 }
 .eval-sort:hover { color: var(--text); }
+.eval-flag, .eval-flag-sort { grid-area: flag; display: inline-flex; align-items: center; padding: 0; border: 0; background: none; color: var(--text-dim); cursor: pointer; }
+.eval-flag svg, .eval-flag-sort svg { width: 18px; height: 18px; flex: none; }
+.eval-flag[aria-pressed="true"] { color: var(--accent); }
+.eval-flag:hover, .eval-flag-sort:hover { color: var(--accent); }
 .eval-time { grid-area: time; color: var(--text-dim); font-family: var(--mono); font-size: 11px; white-space: nowrap; }
 .eval-item { grid-area: item; color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .eval-title { grid-area: title; min-width: 0; }
 .eval-title a { color: var(--text); text-decoration: none; overflow-wrap: anywhere; }
 .eval-title a:hover { color: var(--accent); text-decoration: underline; }
-.eval-reason {
-  display: block;
-  color: var(--text-dim);
+.eval-reason, .eval-user-note {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  line-clamp: 3;
   font-size: 11px;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
+.eval-reason { color: var(--text-dim); }
 .eval-price { grid-area: price; font-family: var(--mono); font-size: 11px; }
 .eval-rating {
   grid-area: rating;
@@ -1108,25 +1129,53 @@ html, body {
   white-space: nowrap;
   cursor: help;
 }
-.eval-stage.stage-notified { color: var(--ok); border-color: rgba(74, 222, 128, 0.4); }
+.eval-stage.stage-matched, .eval-stage.stage-notified { color: var(--ok); border-color: rgba(74, 222, 128, 0.4); }
 .eval-stage.stage-rejected { color: var(--warn); border-color: rgba(251, 191, 36, 0.4); }
 .eval-stage.stage-excluded { color: var(--text-dim); }
+.eval-stage.stage-user_rejected, .eval-stage.stage-user_deferred, .eval-stage.stage-no_decision { color: var(--text-dim); }
+.eval-stage.stage-price_dropped, .eval-stage.stage-price_change { color: var(--warn); }
+.eval-review { grid-area: stage; display: flex; flex-direction: column; align-items: flex-start; gap: 4px; min-width: 0; }
+.eval-notified { display: inline-flex; color: var(--ok); }
+.eval-notified svg { width: 16px; height: 16px; }
+.eval-reject, .eval-defer, .eval-undo, .eval-note, .eval-reprocess, .eval-flag { max-width: 100%; font-size: 0.75rem; }
+.eval-stage.stage-discovered { color: var(--text-dim); }
+#reject-dialog { max-width: min(440px, 90vw); border: 1px solid var(--border); border-radius: 8px; background: var(--bg-elev); color: var(--text); padding: 20px; }
+#reject-dialog::backdrop { background: rgba(0, 0, 0, 0.55); }
+#reject-form { display: flex; flex-direction: column; gap: 10px; }
+#reject-form h3, #reject-form p { margin: 0; }
+#reject-form label { font-weight: 600; }
+#reject-form select, #reject-form textarea { width: 100%; box-sizing: border-box; }
+.reject-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.rank-row { cursor: grab; }
+.rank-dragging { opacity: 0.45; }
+.eval-rank-label { grid-column: 1 / -1; color: var(--text-dim); cursor: grab; white-space: nowrap; }
+.eval-rank-buttons { grid-area: rank; display: grid; grid-template-columns: 1fr 1fr; gap: 3px; }
+.eval-rank-move { font-size: 10px; padding: 1px 4px; line-height: 1.4; white-space: nowrap; }
+.eval-rank-arrow { font-size: 12px; font-weight: 700; margin-right: 2px; }
+.eval-user-note { color: var(--text); }
 .eval-empty { padding: 16px 12px; color: var(--text-dim); }
 
 /* A narrow pane shows each listing as a card. */
 @container (max-width: 560px) {
-  .eval-head { display: none; }
+  .eval-head { display: flex; }
+  .eval-head > :not(:first-child) { display: none; }
   .eval-row {
-    grid-template-columns: auto auto minmax(0, 1fr) auto;
+    grid-template-columns: 24px auto auto minmax(0, 1fr) auto;
     grid-template-areas:
-      "stage rating price time"
-      "title title title title"
-      "item item item item";
+      "flag stage rating price time"
+      ". title title title title"
+      ". item item item item";
     gap: 3px 8px;
     padding: 8px 12px;
   }
+  .listings.ranking .eval-row {
+    grid-template-columns: 24px 100px auto auto minmax(0, 1fr) auto;
+    grid-template-areas:
+      "flag rank stage rating price time"
+      ". rank title title title title"
+      ". rank item item item item";
+  }
   .eval-price { justify-self: start; }
-  .eval-reason { white-space: normal; }
 }
 
 .footer {

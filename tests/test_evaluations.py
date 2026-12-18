@@ -18,6 +18,7 @@ from ai_marketplace_monitor.ai import AIResponse
 from ai_marketplace_monitor.channels import Channel
 from ai_marketplace_monitor.evaluations import (
     EXCLUDED,
+    MATCHED,
     NOTIFIED,
     PENDING,
     REJECTED,
@@ -52,6 +53,8 @@ def eval_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Cach
     """A private cache that the recording hooks write to."""
     c = Cache(str(tmp_path / "cache"))
     monkeypatch.setattr(evaluations, "cache", c)
+    from ai_marketplace_monitor import monitor as monitor_module
+    monkeypatch.setattr(monitor_module, "cache", c)
     yield c
     c.close()
 
@@ -117,7 +120,7 @@ def test_later_decision_overwrites_earlier(eval_cache: Cache) -> None:
     record_evaluation(_record(item="cycle", stage=EXCLUDED), local_cache=eval_cache)
     records = {r.item: r for r in _all(eval_cache)}
     assert len(records) == 2
-    assert records["bike"].stage == NOTIFIED
+    assert records["bike"].stage == MATCHED and records["bike"].notification_sent
     assert records["bike"].rating == 5
     assert records["cycle"].stage == EXCLUDED
 
@@ -257,7 +260,7 @@ def test_record_seen_updates_status_but_not_the_decision(eval_cache: Cache) -> N
     record_evaluation(_record(stage=NOTIFIED, rating=5, when=T + 100), local_cache=eval_cache)
     record_seen("facebook", "1", "bike", "$80", now=T + 500, local_cache=eval_cache)
     (saved,) = _all(eval_cache)
-    assert (saved.time, saved.stage, saved.rating) == (T + 100, NOTIFIED, 5)
+    assert (saved.time, saved.stage, saved.rating) == (T + 100, MATCHED, 5)
     assert (saved.last_seen, saved.price, saved.previous_price) == (T + 500, "$80", "$100")
 
 
@@ -331,6 +334,16 @@ def test_filter_evaluations_sort() -> None:
         filter_evaluations(records, sort="price")
 
 
+@pytest.mark.parametrize(("legacy", "expected"), [
+    ("missing required keywords: g260, g250, s600", "No required keyword found in the listing"),
+    ("missing required title keywords: g260, g250", "No required keyword found in the title"),
+])
+def test_legacy_keyword_exclusion_reasons_omit_keyword_list(legacy: str, expected: str) -> None:
+    data = _record(stage=EXCLUDED).to_dict()
+    data["reason"] = legacy
+    assert EvaluationRecord.from_dict(data).reason == expected
+
+
 def test_filter_evaluations() -> None:
     now = time.time()
     records = [
@@ -379,12 +392,12 @@ def _item(**kwargs: Any) -> FacebookItemConfig:
             {"title": "Broken bike"},
             "excluded keyword: broken",
         ),
-        ({"keywords": ["carbon"]}, {}, {}, "missing required keywords: carbon"),
+        ({"keywords": ["carbon"]}, {}, {}, "No required keyword found in the listing"),
         (
             {"title_keywords": ["carbon"]},
             {},
             {"title": "Road bike", "description": "carbon frame"},
-            "missing required title keywords: carbon",
+            "No required keyword found in the title",
         ),
         ({"title_keywords": ["carbon"]}, {}, {"title": "Carbon road bike"}, None),
         ({}, {"seller_locations": ["dallas"]}, {"location": "Katy, TX"}, "out of area: Katy, TX"),
@@ -432,7 +445,12 @@ def test_search_item_records_rejected_listings(eval_cache: Cache) -> None:
     monitor.logger = None
     monitor.config = MagicMock()
     monitor.config.user = {"me": MagicMock()}
+    market_config = FacebookMarketplaceConfig(name="facebook", search_city=["houston"])
+    item = _item(rating=[4])
+    monitor.config.marketplace = {"facebook": market_config}
+    monitor.config.item_targets = {item.name: {"facebook": item}}
     marketplace = MagicMock()
+    marketplace.keyboard_monitor = None
     marketplace.search.return_value = [_listing("1")]
     with (
         patch.object(monitor, "evaluate_by_ai", return_value=AIResponse(2, "too old")),
@@ -442,13 +460,64 @@ def test_search_item_records_rejected_listings(eval_cache: Cache) -> None:
     ):
         user_cls.return_value.notification_status.return_value = None
         monitor.search_item(
-            FacebookMarketplaceConfig(name="facebook", search_city=["houston"]),
+            market_config,
             marketplace,
-            _item(rating=[4]),
+            item,
         )
     [record] = _all(eval_cache)
     assert (record.stage, record.rating, record.ai_comment) == (REJECTED, 2, "too old")
     assert record.reason == "rating 2 < 4: too old"
+
+
+def test_match_is_saved_before_search_finishes_and_notification_sends(
+    eval_cache: Cache, user: User, item_config: FacebookItemConfig
+) -> None:
+    monitor = MarketplaceMonitor.__new__(MarketplaceMonitor)
+    monitor.logger = None
+    monitor.config = MagicMock()
+    monitor.config.user = {name: MagicMock() for name in (item_config.notify or ["me"])}
+    market_config = FacebookMarketplaceConfig(name="facebook", search_city=["houston"])
+    monitor.config.marketplace = {"facebook": market_config}
+    monitor.config.item_targets = {item_config.name: {"facebook": item_config}}
+    marketplace = MagicMock()
+    marketplace.keyboard_monitor = None
+    listing = _listing("1")
+
+    def interrupted_search() -> Iterator[Listing]:
+        yield listing
+        from threading import Event
+        for _ in range(300):
+            [saved] = _all(eval_cache)
+            if saved.stage == MATCHED:
+                break
+            Event().wait(0.01)
+        assert (saved.stage, saved.rating, saved.ai_comment) == (MATCHED, 5, "great")
+        raise KeyboardInterrupt
+
+    marketplace.search.return_value = interrupted_search()
+    with (
+        patch.object(monitor, "evaluate_by_ai", return_value=AIResponse(5, "great")),
+        patch("ai_marketplace_monitor.monitor.User") as user_cls,
+        patch("ai_marketplace_monitor.monitor.counter"),
+        patch("ai_marketplace_monitor.monitor.time.sleep"),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        user_cls.return_value.notification_status.return_value = None
+        monitor.search_item(
+            market_config,
+            marketplace,
+            item_config,
+        )
+    [saved] = _all(eval_cache)
+    assert saved.stage == MATCHED
+    assert filter_evaluations([saved], stage=MATCHED) == [saved]
+
+    with _channel_sends(False):
+        user.notify([listing], [AIResponse(5, "great")], item_config, local_cache=eval_cache)
+    assert _all(eval_cache)[0].stage == MATCHED
+    with _channel_sends(True):
+        user.notify([listing], [AIResponse(5, "great")], item_config, local_cache=eval_cache)
+    assert _all(eval_cache)[0].stage == MATCHED and _all(eval_cache)[0].notification_sent
 
 
 def _channel_sends(sent: bool) -> Any:
@@ -465,7 +534,7 @@ def test_notify_records_notified_listings(
     with _channel_sends(True):
         user.notify([rated, unrated], ratings, item_config, local_cache=eval_cache)
     records = {r.id: r for r in _all(eval_cache)}
-    assert records["1"].stage == NOTIFIED
+    assert records["1"].stage == MATCHED and records["1"].notification_sent
     assert (records["1"].rating, records["1"].ai_comment) == (5, "great")
     assert (records["2"].rating, records["2"].ai_comment) == (None, "")
     assert records["1"].item == item_config.name
@@ -551,6 +620,10 @@ def test_api_sorts_before_limit(
         return [r["id"] for r in client.get(f"/api/evaluations?{query}").json()["records"]]
 
     assert ids("sort=rating&limit=1") == ["best"]
+    assert client.post("/api/evaluations/flag", json={"marketplace": "facebook", "listing_id": "best", "item": "bike", "flagged": True}).status_code == 200
+    assert ids("sort=flagged&limit=1") == ["best"]
+    assert ids("sort=flagged&order=asc&limit=2") == ["n0", "n1"]
+    assert list(csv.DictReader(io.StringIO(client.get("/api/evaluations.csv?sort=flagged").text)))[0]["user_flagged"] == "True"
     assert ids("sort=rating&order=asc&limit=2") == ["n0", "n1"]
     assert ids("limit=2") == ["n0", "n1"]
     assert ids("order=asc&limit=1") == ["best"]
@@ -590,3 +663,297 @@ def test_api_evaluations_require_session_when_exposed(
     client = _client(tmp_path, eval_cache, monkeypatch, exposed=True)
     assert client.get("/api/evaluations").status_code == 401
     assert client.get("/api/evaluations.csv").status_code == 401
+
+
+def test_user_review_api_price_drop_and_undo(tmp_path: Path, eval_cache: Cache, monkeypatch: pytest.MonkeyPatch) -> None:
+    record = _record("reviewed", item="bike", stage=NOTIFIED, rating=4)
+    record_evaluation(record, local_cache=eval_cache)
+    client = _client(tmp_path, eval_cache, monkeypatch)
+    body = {"marketplace": "facebook", "listing_id": "reviewed", "item": "bike", "reason": "overpriced", "decision": "deferred", "note": "Wait for a deal"}
+    response = client.post("/api/evaluations/review", json=body)
+    assert response.status_code == 200, response.text
+    data = client.get("/api/evaluations", params={"stage": "user_deferred"}).json()
+    [row] = data["records"]
+    assert (row["stage"], row["rating"], row["review_reason"], row["review_price"]) == ("user_deferred", 4, "overpriced", "$100")
+    assert row["review_note"] == "Wait for a deal"
+    record_seen("facebook", "reviewed", "bike", "$90", local_cache=eval_cache)
+    [row] = client.get("/api/evaluations", params={"stage": "price_change"}).json()["records"]
+    assert (row["price"], row["review_price"], row["rating"]) == ("$90", "$100", 4)
+    body["reason"] = None
+    assert client.post("/api/evaluations/review", json=body).status_code == 200
+    [row] = client.get("/api/evaluations").json()["records"]
+    assert row["stage"] == MATCHED and row["notification_sent"] and row["rating"] == 4
+
+
+def test_rejection_during_scan_is_omitted_from_email(eval_cache: Cache) -> None:
+    monitor = MarketplaceMonitor.__new__(MarketplaceMonitor)
+    monitor.logger = None
+    monitor.config = MagicMock()
+    monitor.config.user = {"me": MagicMock()}
+    item = _item(rating=[4])
+    listing = _listing("1")
+    marketplace = MagicMock()
+    def search() -> Iterator[Listing]:
+        yield listing
+        [record] = _all(eval_cache)
+        evaluations.set_user_review(record, "wrong_model", local_cache=eval_cache)
+    marketplace.search.return_value = search()
+    with (patch.object(monitor, "evaluate_by_ai", return_value=AIResponse(5, "great")),
+          patch("ai_marketplace_monitor.monitor.User") as user_cls,
+          patch("ai_marketplace_monitor.monitor.counter"),
+          patch("ai_marketplace_monitor.monitor.time.sleep")):
+        user_cls.return_value.notification_status.return_value = None
+        monitor.search_item(FacebookMarketplaceConfig(name="facebook", search_city=["houston"]), marketplace, item)
+        user_cls.return_value.notify.assert_not_called()
+    assert evaluations.get_user_review("facebook", "1", item.name, local_cache=eval_cache)["reason"] == "wrong_model"
+
+
+def test_review_survives_reevaluation_and_only_overpriced_tracks_drops(eval_cache: Cache) -> None:
+    record = _record("1", item="bike", stage=MATCHED, rating=4)
+    record_evaluation(record, local_cache=eval_cache)
+    evaluations.set_user_review(record, "poor_condition", local_cache=eval_cache)
+    updated = _record("1", item="bike", stage=REJECTED, rating=2)
+    record_evaluation(updated, local_cache=eval_cache)
+    record_seen("facebook", "1", "bike", "$50", local_cache=eval_cache)
+    [stored] = _all(eval_cache)
+    shown = evaluations.display_user_review(stored, local_cache=eval_cache)
+    assert (shown.stage, shown.ai_stage, shown.rating, shown.review_reason) == ("user_rejected", REJECTED, 2, "poor_condition")
+    assert not evaluations.get_user_review("facebook", "1", "bike", local_cache=eval_cache)["price_changed"]
+
+
+def test_listing_notes_are_searchable_and_survive_reevaluation_and_review_undo(
+    tmp_path: Path, eval_cache: Cache, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    record = _record("note-test", item="bike", stage=NOTIFIED, rating=4)
+    record_evaluation(record, local_cache=eval_cache)
+    client = _client(tmp_path, eval_cache, monkeypatch)
+    identity = {"marketplace": "facebook", "listing_id": "note-test", "item": "bike"}
+    result = client.post("/api/evaluations/note", json={**identity, "note": "Needs DIN adapter"})
+    assert result.status_code == 200, result.text
+    [row] = client.get("/api/evaluations", params={"q": "dIn AdApTeR"}).json()["records"]
+    assert row["user_note"] == "Needs DIN adapter"
+    response = client.get("/api/evaluations.csv", params={"q": "DIN adapter"})
+    assert "Needs DIN adapter" in response.text
+    assert client.post("/api/evaluations/review", json={**identity, "reason": "other", "note": "older hose"}).status_code == 200
+    assert len(client.get("/api/evaluations", params={"q": "older hose"}).json()["records"]) == 1
+    assert client.post("/api/evaluations/review", json={**identity, "reason": None}).status_code == 200
+    record_evaluation(_record("note-test", item="bike", stage=REJECTED, rating=2), local_cache=eval_cache)
+    [row] = client.get("/api/evaluations", params={"q": "DIN adapter"}).json()["records"]
+    assert row["user_note"] == "Needs DIN adapter" and row["stage"] == REJECTED
+    assert client.post("/api/evaluations/note", json={**identity, "note": ""}).status_code == 200
+    assert client.get("/api/evaluations", params={"q": "DIN adapter"}).json()["records"] == []
+    assert client.post("/api/evaluations/note", json={**identity, "listing_id": "missing", "note": "x"}).status_code == 404
+
+
+def test_user_rank_moves_persist_and_filters_do_not_discard_hidden_order(
+    tmp_path: Path, eval_cache: Cache, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for index, name in enumerate(("first", "hidden", "last")):
+        rec = _record(name, item="bike", title=name, stage=MATCHED, rating=4, when=time.time() + index)
+        record_evaluation(rec, local_cache=eval_cache)
+    client = _client(tmp_path, eval_cache, monkeypatch)
+    def identity(name: str) -> dict[str, str]:
+        return {"marketplace": "facebook", "listing_id": name, "item": "bike"}
+    body = {"source": identity("first"), "target": identity("last"), "position": "before"}
+    assert client.post("/api/evaluations/rank", json=body).status_code == 200
+    params = {"sort": "rank", "order": "asc"}
+    rows = client.get("/api/evaluations", params=params).json()["records"]
+    assert [r["id"] for r in rows] == ["first", "last", "hidden"]
+    assert [r["user_rank"] for r in rows] == [1, 2, 3]
+    body = {"source": identity("hidden"), "target": identity("first"), "position": "after"}
+    assert client.post("/api/evaluations/rank", json=body).status_code == 200
+    rows = client.get("/api/evaluations", params=params).json()["records"]
+    assert [r["id"] for r in rows] == ["first", "hidden", "last"]
+    visible = client.get("/api/evaluations", params={**params, "q": "hidden"}).json()["records"]
+    assert len(visible) == 1 and visible[0]["user_rank"] == 2
+    assert "user_rank" in client.get("/api/evaluations.csv", params=params).text
+    record_evaluation(_record("last", item="bike", stage=REJECTED, rating=2, when=time.time() + 150), local_cache=eval_cache)
+    rows = client.get("/api/evaluations", params=params).json()["records"]
+    assert [r["id"] for r in rows] == ["first", "hidden", "last"]
+    body["position"] = "sideways"
+    assert client.post("/api/evaluations/rank", json=body).status_code == 400
+    body = {"source": identity("missing"), "target": identity("first"), "position": "before"}
+    assert client.post("/api/evaluations/rank", json=body).status_code == 404
+
+
+def test_rank_button_moves_use_overall_order_and_clamp_to_ends(
+    tmp_path: Path, eval_cache: Cache, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = time.time()
+    for i in range(15):
+        record_evaluation(_record(str(i), item="bike", when=now - i), local_cache=eval_cache)
+    client = _client(tmp_path, eval_cache, monkeypatch)
+    identity = {"marketplace": "facebook", "listing_id": "12", "item": "bike"}
+    def rank() -> int:
+        rows = client.get("/api/evaluations", params={"sort": "rank", "order": "asc"}).json()["records"]
+        [row] = [r for r in rows if r["id"] == "12"]
+        return row["user_rank"]
+    assert rank() == 13
+    for movement, expected in (("-10", 3), ("-5", 1), ("+5", 6), ("+10", 15), ("top", 1), ("bottom", 15), ("-1", 14), ("+1", 15)):
+        assert client.post("/api/evaluations/rank/move", json={**identity, "move": movement}).status_code == 200
+        assert rank() == expected
+    assert client.post("/api/evaluations/rank/move", json={**identity, "move": "+2"}).status_code == 400
+
+
+def test_cached_discovery_migration_is_idempotent_and_preserves_decisions(
+    tmp_path: Path, eval_cache: Cache, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    missing = _listing("cached-only", title="Cached Scuba Set")
+    missing.to_cache(missing.post_url, local_cache=eval_cache)
+    decided = _listing("has-decision", title="Already evaluated")
+    decided.to_cache(decided.post_url, local_cache=eval_cache)
+    record_evaluation(EvaluationRecord.from_listing(decided, item="old-search", stage=REJECTED, rating=2), local_cache=eval_cache)
+    client = _client(tmp_path, eval_cache, monkeypatch)
+    (tmp_path / "config.toml").write_text("[marketplace.facebook]\nsearch_city='houston'\n[item.regulator]\nsearch_phrases='scuba'\n", encoding="utf-8")
+    assert evaluations.migrate_cached_discoveries("regulator", local_cache=eval_cache) == 1
+    assert evaluations.migrate_cached_discoveries("regulator", local_cache=eval_cache) == 0
+    result = client.get("/api/evaluations", params={"stage": "discovered"})
+    assert result.status_code == 200, result.text
+    [row] = result.json()["records"]
+    assert (row["id"], row["item"], row["stage"], row["rating"]) == ("cached-only", "regulator", "discovered", None)
+    assert row["time"] > 0 and "original discovery time unknown" in row["reason"]
+    assert evaluations.find_evaluation("facebook", "cached-only", "regulator", local_cache=eval_cache).stage == "discovered"
+    assert client.get("/api/evaluations.csv", params={"stage": "discovered"}).status_code == 200
+    identity = {"marketplace": "facebook", "listing_id": "cached-only", "item": "regulator"}
+    assert client.post("/api/evaluations/note", json={**identity, "note": "Review regulator"}).status_code == 200
+    [row] = client.get("/api/evaluations", params={"stage": "discovered", "q": "Review regulator"}).json()["records"]
+    assert row["user_note"] == "Review regulator"
+    assert client.post("/api/evaluations/review", json={**identity, "reason": "wrong_model"}).status_code == 200
+    assert client.get("/api/evaluations", params={"stage": "discovered"}).json()["records"] == []
+    [row] = client.get("/api/evaluations", params={"stage": "user_rejected"}).json()["records"]
+    assert row["id"] == "cached-only" and row["user_note"] == "Review regulator"
+    assert client.post("/api/evaluations/review", json={**identity, "reason": None}).status_code == 200
+    [row] = client.get("/api/evaluations", params={"stage": "discovered"}).json()["records"]
+    assert row["id"] == "cached-only"
+
+
+def test_migrated_discoveries_can_be_ranked(
+    tmp_path: Path, eval_cache: Cache, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in ("cached-a", "cached-b", "cached-c"):
+        listing = _listing(name, title=name)
+        listing.to_cache(listing.post_url, local_cache=eval_cache)
+    client = _client(tmp_path, eval_cache, monkeypatch)
+    (tmp_path / "config.toml").write_text("[item.regulator]\nsearch_phrases='scuba'\n", encoding="utf-8")
+    assert evaluations.migrate_cached_discoveries("regulator", local_cache=eval_cache) == 3
+    def ident(name: str) -> dict[str, str]:
+        return {"marketplace": "facebook", "listing_id": name, "item": "regulator"}
+    result = client.post("/api/evaluations/rank", json={"source": ident("cached-c"), "target": ident("cached-a"), "position": "before"})
+    assert result.status_code == 200, result.text
+    rows = client.get("/api/evaluations", params={"stage": "discovered", "sort": "rank", "order": "asc"}).json()["records"]
+    assert {row["id"] for row in rows} == {"cached-a", "cached-b", "cached-c"}
+    assert [row["id"] for row in rows].index("cached-c") < [row["id"] for row in rows].index("cached-a")
+
+
+def test_good_matches_filter_includes_matched_and_notified(tmp_path: Path, eval_cache: Cache, monkeypatch: pytest.MonkeyPatch) -> None:
+    for ident, stage in (("a", MATCHED), ("b", NOTIFIED), ("c", REJECTED)):
+        record_evaluation(_record(ident, stage=stage, rating=4), local_cache=eval_cache)
+    client = _client(tmp_path, eval_cache, monkeypatch)
+    rows = client.get("/api/evaluations", params={"stage": "good_matches"}).json()["records"]
+    assert {r["id"] for r in rows} == {"a", "b"}
+    rows = client.get("/api/evaluations", params={"stage": "matched", "notified": "true"}).json()["records"]
+    assert [r["id"] for r in rows] == ["b"]
+    assert len(list(csv.DictReader(io.StringIO(client.get("/api/evaluations.csv?notified=true").text)))) == 1
+
+
+def test_migration_preserves_existing_no_decision_review(eval_cache: Cache) -> None:
+    listing = _listing("reviewed", title="Reviewed cached item")
+    listing.to_cache(listing.post_url, local_cache=eval_cache)
+    record = EvaluationRecord.from_listing(listing, item="regulator", stage="no_decision")
+    record_evaluation(record, local_cache=eval_cache)
+    evaluations.set_user_review(record, "wrong_model", "review note", local_cache=eval_cache)
+    assert evaluations.migrate_cached_discoveries("regulator", local_cache=eval_cache) == 1
+    saved = evaluations.find_evaluation("facebook", "reviewed", "regulator", local_cache=eval_cache)
+    assert saved.stage == "discovered"
+    assert evaluations.get_user_review("facebook", "reviewed", "regulator", local_cache=eval_cache)["note"] == "review note"
+    assert evaluations.display_user_review(saved, local_cache=eval_cache).stage == "user_rejected"
+
+
+def test_cached_evaluation_saves_decision_without_notification(eval_cache: Cache, monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+    from ai_marketplace_monitor.webui import cached_evaluation as recovery
+    item = FacebookItemConfig(name="regulator", marketplace="facebook", search_phrases=["scuba"], keywords=["scubapro"], rating=[4], max_price="300")
+    market = FacebookMarketplaceConfig(name="facebook", search_city=["houston"])
+    config = SimpleNamespace(item_targets={"regulator": {"facebook": item}}, marketplace={"facebook": market})
+    listing = _listing("123", title="Scubapro S600")
+    listing.to_cache(listing.post_url, local_cache=eval_cache)
+    monkeypatch.setattr(recovery, "make_ai_agents", lambda config: [object()])
+    monkeypatch.setattr(recovery, "evaluate_with_agents", lambda *args: AIResponse(4, "Target model"))
+    result = recovery.evaluate_cached(config, eval_cache, "facebook", "123", "regulator")
+    assert result == {"status": MATCHED, "rating": 4}
+    [record] = _all(eval_cache)
+    assert (record.stage, record.rating, record.ai_comment) == (MATCHED, 4, "Target model")
+    assert recovery.evaluate_cached(config, eval_cache, "facebook", "123", "regulator")["status"] == "skipped"
+    assert not any(isinstance(k, tuple) and k[0] == CacheType.USER_NOTIFIED.value for k in eval_cache.iterkeys())
+
+
+def test_cached_evaluation_filters_and_ai_failure_do_not_invent_matches(eval_cache: Cache, monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+    from ai_marketplace_monitor.webui import cached_evaluation as recovery
+    item = FacebookItemConfig(name="regulator", marketplace="facebook", search_phrases=["scuba"], keywords=["scubapro"], rating=[4], max_price="300")
+    market = FacebookMarketplaceConfig(name="facebook", search_city=["houston"])
+    config = SimpleNamespace(item_targets={"regulator": {"facebook": item}}, marketplace={"facebook": market})
+    irrelevant = _listing("124", title="Oceanic fins", description="Oceanic fins only")
+    irrelevant.to_cache(irrelevant.post_url, local_cache=eval_cache)
+    assert recovery.evaluate_cached(config, eval_cache, "facebook", "124", "regulator")["status"] == EXCLUDED
+    match = _listing("125", title="Scubapro S600")
+    match.to_cache(match.post_url, local_cache=eval_cache)
+    monkeypatch.setattr(recovery, "make_ai_agents", lambda config: [])
+    monkeypatch.setattr(recovery, "evaluate_with_agents", lambda *args: AIResponse(5, AIResponse.NOT_EVALUATED))
+    with pytest.raises(RuntimeError):
+        recovery.evaluate_cached(config, eval_cache, "facebook", "125", "regulator")
+    assert evaluations.find_evaluation("facebook", "125", "regulator", local_cache=eval_cache) is None
+
+
+def test_cached_evaluation_api_queues_without_calling_ai(tmp_path: Path, eval_cache: Cache, monkeypatch: pytest.MonkeyPatch) -> None:
+    from ai_marketplace_monitor import pipeline
+    listing = _listing("123", title="Scubapro S600")
+    listing.to_cache(listing.post_url, local_cache=eval_cache)
+    client = _client(tmp_path, eval_cache, monkeypatch)
+    (tmp_path / "config.toml").write_text("[item.regulator]\nsearch_phrases='scuba'\n", encoding="utf-8")
+    evaluations.migrate_cached_discoveries("regulator", local_cache=eval_cache)
+    response = client.post("/api/evaluations/reprocess", json={"marketplace": "facebook", "listing_id": "123", "item": "regulator"})
+    assert response.status_code == 200 and response.json()["stage"] == "discovered"
+    record = evaluations.find_evaluation("facebook", "123", "regulator", local_cache=eval_cache)
+    assert record.stage == "discovered"
+    work = eval_cache.get(pipeline.work_key("facebook", "123", "regulator"))
+    assert work["state"] == pipeline.READY and work["email_pending"] is False
+
+
+
+def test_reprocess_marks_discovered_without_ai_and_preserves_notes_and_notification(
+    tmp_path: Path, eval_cache: Cache, monkeypatch: pytest.MonkeyPatch, user: User, item_config: FacebookItemConfig
+) -> None:
+    listing = _listing("reprocess-test")
+    record = EvaluationRecord.from_listing(listing, item=item_config.name, stage=NOTIFIED, rating=4, ai_comment="previous rating")
+    record_evaluation(record, local_cache=eval_cache)
+    evaluations.set_user_review(record, "wrong_model", local_cache=eval_cache)
+    evaluations.set_user_note("facebook", listing.id, item_config.name, "keep this note", local_cache=eval_cache)
+    user.to_cache(listing, local_cache=eval_cache)
+    before = user.notification_status(listing, local_cache=eval_cache)
+    client = _client(tmp_path, eval_cache, monkeypatch)
+    identity = {"marketplace": "facebook", "listing_id": listing.id, "item": item_config.name}
+    result = client.post("/api/evaluations/reprocess", json=identity)
+    assert result.status_code == 200 and result.json()["stage"] == "discovered"
+    [row] = client.get("/api/evaluations", params={"stage": "discovered"}).json()["records"]
+    assert (row["id"], row["rating"], row["ai_comment"], row["user_note"]) == (listing.id, 4, "previous rating", "keep this note")
+    assert not row["review_reason"]
+    assert user.notification_status(listing, local_cache=eval_cache) == before
+    assert client.post("/api/evaluations/reprocess", json={**identity, "listing_id": "missing"}).status_code == 404
+
+
+def test_flag_is_independent_and_deferred_price_increase_is_reviewable(tmp_path: Path, eval_cache: Cache, monkeypatch: pytest.MonkeyPatch) -> None:
+    record = _record("flag-test", item="bike", stage=MATCHED, rating=4)
+    record_evaluation(record, local_cache=eval_cache)
+    client = _client(tmp_path, eval_cache, monkeypatch)
+    identity = {"marketplace": "facebook", "listing_id": "flag-test", "item": "bike"}
+    assert client.post("/api/evaluations/flag", json={**identity, "flagged": True}).status_code == 200
+    assert client.post("/api/evaluations/review", json={**identity, "decision": "deferred", "reason": "poor_condition", "note": "inspect"}).status_code == 200
+    [row] = client.get("/api/evaluations", params={"flagged": "true", "stage": "user_deferred"}).json()["records"]
+    assert row["user_flagged"] and row["rating"] == 4
+    record_seen("facebook", "flag-test", "bike", "$120", local_cache=eval_cache)
+    [row] = client.get("/api/evaluations", params={"stage": "price_change"}).json()["records"]
+    assert (row["price"], row["review_price"], row["review_reason"]) == ("$120", "$100", "poor_condition")
+    assert client.post("/api/evaluations/flag", json={**identity, "flagged": False}).status_code == 200
+    assert client.get("/api/evaluations", params={"flagged": "true"}).json()["records"] == []
+    assert len(client.get("/api/evaluations", params={"stage": "price_change"}).json()["records"]) == 1

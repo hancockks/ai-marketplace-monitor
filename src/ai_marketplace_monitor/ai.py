@@ -40,6 +40,9 @@ def _answer_key(listing: Listing, item_config: Any, marketplace_config: Any) -> 
         marketplace_config.hash,
         listing.hash,
     )
+    extra_prompt = resolve_option("extra_prompt", item_config, marketplace_config)
+    if extra_prompt and "{today}" in extra_prompt:
+        key = (*key, datetime.now().date().isoformat())
     return (*key, listing.seller_state) if listing.seller_state else key
 
 
@@ -531,6 +534,7 @@ class AIBackend(Generic[TAIConfig]):
         prompt += "\n"
         extra_prompt = resolve_option("extra_prompt", item_config, marketplace_config)
         if extra_prompt is not None:
+            extra_prompt = extra_prompt.replace("{today}", datetime.now().date().isoformat())
             prompt += f"\n{extra_prompt.strip()}\n"
         # rating_prompt
         rating_prompt = resolve_option("rating_prompt", item_config, marketplace_config)

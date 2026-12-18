@@ -195,7 +195,7 @@ def _is_update(record: EvaluationRecord, since: float, until: float) -> bool:
     The window's start is excluded: a change dated at a cutoff (by the status check before
     that digest) belongs to the digest ending there, not to the next one.
     """
-    if record.stage != NOTIFIED or record.time >= since:
+    if (record.stage != NOTIFIED and not record.notification_sent) or record.time >= since:
         return False
     if record.state in (SOLD, PENDING) and since < record.state_changed <= until:
         return True
@@ -247,7 +247,7 @@ def build_digest(
             digest.excluded[reason] = digest.excluded.get(reason, 0) + 1
             continue
         listing = _digest_listing(record)
-        if record.stage == NOTIFIED:
+        if record.stage == NOTIFIED or (record.stage == "matched" and record.notification_sent):
             digest.notified.append(listing)
         elif record.stage == REJECTED:
             digest.rejected.append(listing)

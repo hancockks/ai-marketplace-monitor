@@ -92,6 +92,30 @@ def test_extra_prompt(
     assert "myprompt" in prompt
 
 
+def test_today_in_prompt_and_ai_cache_key(
+    ollama: OllamaBackend,
+    listing: Listing,
+    item_config: FacebookItemConfig,
+    marketplace_config: FacebookMarketplaceConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    item_config.extra_prompt = "Today is {today}. Check service history."
+
+    class Clock:
+        day = datetime(2026, 12, 11)
+
+        @classmethod
+        def now(cls) -> datetime:
+            return cls.day
+
+    monkeypatch.setattr(ai_module, "datetime", Clock)
+    assert "Today is 2026-12-11" in ollama.get_prompt(listing, item_config, marketplace_config)
+    first = ai_module._answer_key(listing, item_config, marketplace_config)
+    Clock.day = datetime(2026, 12, 12)
+    assert "Today is 2026-12-12" in ollama.get_prompt(listing, item_config, marketplace_config)
+    assert first != ai_module._answer_key(listing, item_config, marketplace_config)
+
+
 def _photo(size: Tuple[int, int] = (2000, 1000)) -> bytes:
     buffer = io.BytesIO()
     Image.new("RGB", size, "red").save(buffer, format="PNG")

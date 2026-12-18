@@ -1,5 +1,9 @@
 import sys
+import copy
+import threading
 import time
+import random
+from datetime import datetime, timedelta
 from logging import Logger
 from pathlib import Path
 from typing import Any, ClassVar, Dict, Iterable, List, Tuple, Type
@@ -14,15 +18,27 @@ from rich.prompt import Prompt
 
 from . import COMMUNITY_MESSAGE
 from .ai import AIBackend, AIResponse
+from . import pipeline
 from .config import Config, resolve_config_files, supported_ai_backends
 from .control import control
 from .digest import digest_times, pending_digest_windows, send_due_digest
 from .evaluations import (
+    MATCHED,
+    EXCLUDED,
+    _usd_amount,
+    READY_AI,
+    AI_ERROR,
+    DISCOVERED,
     NOTIFIED,
     REJECTED,
     SOLD,
     EvaluationRecord,
     iter_evaluations,
+    migrate_cached_discoveries,
+    find_evaluation,
+    update_evaluation,
+    get_user_review,
+    review_lock,
     record_evaluation,
     set_history_days,
 )
@@ -52,6 +68,24 @@ from .utils import (
     hilight,
 )
 
+# Persistent completion timestamps are per marketplace and search item.
+SEARCH_COMPLETION_TAG = "search-completion"
+NOTIFIER_POLL_SECONDS = 5
+
+
+def search_completion_key(marketplace: str, item: str) -> tuple[str, str, str]:
+    return (SEARCH_COMPLETION_TAG, marketplace, item)
+
+
+def search_next_run(marketplace: str, item: str, minimum: int, maximum: int) -> datetime:
+    """Run new/overdue searches immediately; otherwise wait since last completion."""
+    last = cache.get(search_completion_key(marketplace, item))
+    if not isinstance(last, (int, float)) or last <= 0:
+        return datetime.now()
+    delay = random.randint(minimum, maximum)
+    return datetime.fromtimestamp(last) + timedelta(seconds=delay)
+
+
 # tag of the daily digest jobs, followed by the user name
 DIGEST_TAG = "digest:"
 
@@ -68,7 +102,7 @@ def status_candidates(
     """The notified listings whose status the digest should check, by marketplace."""
     by_item: Dict[str, List[EvaluationRecord]] = {}
     for record in records:
-        if record.stage != NOTIFIED or record.time < now - STATUS_LOOKBACK:
+        if (record.stage != NOTIFIED and not record.notification_sent) or record.time < now - STATUS_LOOKBACK:
             continue
         if record.state == SOLD or record.checked > now - STATUS_RECHECK_AFTER:
             continue
@@ -296,134 +330,225 @@ class MarketplaceMonitor:
         for agent in self.ai_agents:
             agent.last_request = last_requests.get(agent.config.name)
 
+    def _start_pipeline(self: "MarketplaceMonitor") -> pipeline.BatchCoordinator:
+        coordinator = getattr(self, "pipeline_coordinator", None)
+        if coordinator is None:
+            self._pipeline_ai_lock = threading.Lock()
+            coordinator = pipeline.BatchCoordinator(cache, self._dispatch_pipeline_work, size=3)
+            self.pipeline_coordinator = coordinator
+            coordinator.start()
+        return coordinator
+
+    def _dispatch_pipeline_work(self: "MarketplaceMonitor", key: tuple, work: Dict[str, Any]) -> None:
+        try:
+            self._process_pipeline_work(key, work)
+        except Exception as exc:
+            with review_lock:
+                if not get_user_review(work["marketplace"], work["id"], work["item"]):
+                    from .logging_redaction import redact_log_text
+                    terminal = int(work.get("attempts", 0)) >= pipeline.MAX_ATTEMPTS
+                    update_evaluation(work["marketplace"], work["id"], work["item"],
+                                      stage=AI_ERROR if terminal else READY_AI,
+                                      reason=("Processing failed: " + redact_log_text(str(exc))[:300]) if terminal else "Processing failed; retry scheduled.",
+                                      local_cache=cache)
+            if self.logger:
+                self.logger.warning("AI worker could not evaluate listing %s", work.get("id"), exc_info=True)
+            raise
+
+    def _process_pipeline_work(self: "MarketplaceMonitor", key: tuple, work: Dict[str, Any]) -> None:
+        """AI-only child work; never touch Playwright or the Facebook browser."""
+        config = self.config
+        if config is None:
+            raise RuntimeError("Configuration is unavailable")
+        marketplace_name, item_name = work.get("marketplace_config", work["marketplace"]), work["item"]
+        market_config = config.marketplace.get(marketplace_name)
+        item_config = config.item_targets.get(item_name, {}).get(marketplace_name)
+        if market_config is None or item_config is None:
+            raise RuntimeError("Search configuration no longer exists")
+        listing = Listing(**work["listing"])
+        with review_lock:
+            if get_user_review(listing.marketplace, listing.id, item_name):
+                pipeline.cancel_work(cache, key)
+                return
+        if not work.get("screened"):
+            # Apply local rules to cached and rediscovered listings without Facebook requests.
+            market_class = marketplace_class(market_config)
+            market = market_class(market_config.name, None, None, None)
+            market.configure(market_config)
+            reason = market.exclusion_reason(listing, item_config)
+            max_price = resolve_option("max_price", item_config, market_config)
+            maximum = _usd_amount(str(max_price)) if max_price is not None else None
+            price = _usd_amount(listing.price)
+            if reason is None and maximum is not None and price is not None and price > maximum:
+                reason = f"cached price {listing.price} exceeds maximum {max_price}"
+            if reason is not None:
+                with review_lock:
+                    if get_user_review(listing.marketplace, listing.id, item_name):
+                        pipeline.cancel_work(cache, key)
+                        return
+                    with cache.transact():
+                        record_evaluation(EvaluationRecord.from_listing(listing, item=item_name, stage=EXCLUDED, reason=reason), local_cache=cache)
+                        pipeline.finish_excluded(cache, key, reason)
+                return
+        if work.get("force_ai"):
+            AIResponse.forget(listing, item_config, market_config, local_cache=cache)
+        agents = getattr(self, "ai_agents", None)
+        # Rate-limited backends share their original agent and lock so configured
+        # intervals remain effective. Unrestricted workers use separate clients.
+        if agents and any(a.config.rate_limit for a in agents):
+            with self._pipeline_ai_lock:
+                result = self.evaluate_by_ai(listing, item_config, market_config)
+        elif agents:
+            result = evaluate_with_agents([copy.copy(a) for a in agents], listing, item_config, market_config, self.logger)
+        else:
+            result = self.evaluate_by_ai(listing, item_config, market_config)
+        if result.comment == AIResponse.NOT_EVALUATED:
+            raise RuntimeError("No AI rating was returned; work remains available for retry.")
+        ratings = resolve_option("rating", item_config, market_config)
+        threshold = ratings[0 if item_config.searched_count == 0 else -1] if ratings else DEFAULT_RATING
+        matched = result.score >= threshold
+        with review_lock:
+            if get_user_review(listing.marketplace, listing.id, item_name):
+                pipeline.cancel_work(cache, key)
+                return
+            record = EvaluationRecord.from_listing(
+                listing, item=item_name, stage=MATCHED if matched else REJECTED,
+                rating=result.score, ai_comment=result.comment,
+                reason="" if matched else f"rating {result.score} < {threshold}: {result.comment}",
+            )
+            with cache.transact():
+                record_evaluation(record, local_cache=cache)
+                pipeline.finish_work(cache, key, matched=matched, rating=result.score, comment=result.comment)
+        if self.logger:
+            self.logger.info(f"[AI] {result.name or 'AI'} rated {listing.title}: {result.score}; {result.comment}")
+
+    def _queue_pipeline_listing(self: "MarketplaceMonitor", listing: Listing, item_config: TItemConfig, run_id: str | None, *, force: bool = False, screened: bool = False, marketplace_name: str | None = None) -> None:
+        with review_lock:
+            if get_user_review(listing.marketplace, listing.id, item_config.name):
+                return
+            with cache.transact():
+                if not pipeline.enqueue(cache, listing, item_config.name, run_id, force=force, screened=screened, marketplace_name=marketplace_name):
+                    return
+                existing = find_evaluation(listing.marketplace, listing.id, item_config.name, local_cache=cache)
+                if existing is None:
+                    record_evaluation(EvaluationRecord.from_listing(listing, item=item_config.name, stage=READY_AI), local_cache=cache)
+                else:
+                    update_evaluation(listing.marketplace, listing.id, item_config.name, stage=READY_AI, local_cache=cache)
+        self._start_pipeline().wake()
+
+    def _send_pipeline_notifications(self: "MarketplaceMonitor", marketplace_config: TMarketplaceConfig, item_config: TItemConfig, users: List[str]) -> bool:
+        assert self.config is not None
+        with review_lock:
+            pending = []
+            for key, work in pipeline.list_work(cache, marketplace=marketplace_config.name, item=item_config.name):
+                if work.get("state") != pipeline.COMPLETE or not work.get("email_pending"):
+                    continue
+                if get_user_review(work["marketplace"], work["id"], work["item"]):
+                    continue
+                pending.append((key, Listing(**work["listing"]), AIResponse(work["rating"], work["comment"])))
+            if not pending:
+                return True
+            if not users:
+                return False
+            listings = [entry[1] for entry in pending]
+            ratings = [entry[2] for entry in pending]
+            for name in users:
+                User(self.config.user[name], logger=self.logger).notify(listings, ratings, item_config)
+            for key, listing, _ in pending:
+                if all(User(self.config.user[name], self.logger).notification_status(listing) == NotificationStatus.NOTIFIED for name in users):
+                    pipeline.mark_emailed(cache, key)
+            return all(not cache.get(key).get("email_pending") for key, _, _ in pending)
+
+    def _resume_completed_pipeline_runs(self: "MarketplaceMonitor") -> None:
+        """Send pending matches only when the entire processing queue is settled."""
+        with review_lock:
+            self._notify_if_queue_settled()
+
+    def _notify_if_queue_settled(self: "MarketplaceMonitor") -> None:
+        assert self.config is not None
+        # Migrate outstanding requests from the earlier per-search scheme.
+        old_runs = pipeline.completed_runs(cache)
+        if old_runs and not cache.get(pipeline.NOTIFICATION_REQUEST):
+            pipeline.request_notification(cache)
+        generation = cache.get(pipeline.NOTIFICATION_REQUEST, 0)
+        if not generation:
+            return
+        if getattr(self, "_search_active", False) or pipeline.notification_waiting(cache, self.logger):
+            return
+        groups = {(w.get("marketplace_config", w["marketplace"]), w["item"])
+                  for _, w in pipeline.list_work(cache)
+                  if w.get("state") == pipeline.COMPLETE and w.get("email_pending")}
+        for marketplace_name, item_name in groups:
+            market = self.config.marketplace.get(marketplace_name)
+            item = self.config.item_targets.get(item_name, {}).get(marketplace_name)
+            if market is None or item is None:
+                return
+            users = resolve_option("notify", item, market) or list(self.config.user.keys())
+            if not self._send_pipeline_notifications(market, item, users):
+                return
+        pipeline.clear_notification(cache, generation)
+        for run_id, _ in old_runs:
+            pipeline.mark_run_signaled(cache, run_id)
+
+    def _start_notifier(self: "MarketplaceMonitor") -> None:
+        if getattr(self, "_notifier_thread", None) is not None:
+            return
+        self._notifier_stop = threading.Event()
+        def run() -> None:
+            while not self._notifier_stop.is_set():
+                try:
+                    self._resume_completed_pipeline_runs()
+                except Exception:
+                    if self.logger:
+                        self.logger.warning("Notification attempt failed; will retry", exc_info=True)
+                self._notifier_stop.wait(NOTIFIER_POLL_SECONDS)
+        self._notifier_thread = threading.Thread(target=run, name="aimm-notifier", daemon=True)
+        self._notifier_thread.start()
+
     def search_item(
         self: "MarketplaceMonitor",
         marketplace_config: TMarketplaceConfig,
         marketplace: Marketplace,
         item_config: TItemConfig,
     ) -> None:
-        """Search for an item on the marketplace."""
-        new_listings: List[Listing] = []
-        listing_ratings = []
-        # users to notify is determined from item, then marketplace, then all users
+        """Keep Facebook serial; hand each eligible listing to the durable AI queue."""
         assert self.config is not None
-        users_to_notify = resolve_option("notify", item_config, marketplace_config) or list(
-            self.config.user.keys()
-        )
-        for listing in marketplace.search(item_config):
-            # duplicated ID should not happen, but sellers could repost the same listing,
-            # potentially under different seller names
-            if listing.id in [x.id for x in new_listings] or listing.content in [
-                x.content for x in new_listings
-            ]:
-                if self.logger:
-                    self.logger.debug(f"Found duplicated result for {listing}")
-                continue
-            # if everyone has been notified
-            if all(
-                User(self.config.user[user], self.logger).notification_status(listing)
-                == NotificationStatus.NOTIFIED
-                for user in users_to_notify
-            ):
-                if self.logger:
-                    self.logger.info(
-                        f"""{hilight("[Skip]", "info")} Already sent notification for item {hilight(listing.title)}, skipping.""",
-                        extra=aimm_event(
-                            "listing_skip",
-                            reason="already_notified",
-                            listing_id=listing.id,
-                            title=listing.title,
-                            item=item_config.name,
-                        ),
-                    )
-                continue
-            # for x in self.find_new_items(found_items)
-            res = self.evaluate_by_ai(
-                listing, item_config=item_config, marketplace_config=marketplace_config
-            )
-            if self.logger:
-                if res.comment == AIResponse.NOT_EVALUATED:
-                    if res.name:
-                        self.logger.info(
-                            f"""{hilight("[AI]", res.style)} {res.name or "AI"} did not evaluate {hilight(listing.title)}."""
-                        )
-                    else:
-                        self.logger.info(
-                            f"""{hilight("[AI]", res.style)} No AI available to evaluate {hilight(listing.title)}."""
-                        )
-                else:
-                    self.logger.info(
-                        f"""{hilight("[AI]", res.style)} {res.name or "AI"} concludes {hilight(f"{res.conclusion} ({res.score}): {res.comment}", res.style)} for listing {hilight(listing.title)}.""",
-                        extra=aimm_event(
-                            "ai_eval",
-                            listing_id=listing.id,
-                            title=listing.title,
-                            url=getattr(listing, "post_url", None)
-                            or getattr(listing, "url", None),
-                            price=getattr(listing, "price", None),
-                            score=res.score,
-                            conclusion=res.conclusion,
-                            comment=res.comment,
-                            ai_name=res.name,
-                            item=item_config.name,
-                        ),
-                    )
-            rating_values = resolve_option("rating", item_config, marketplace_config)
-            acceptable_rating = (
-                rating_values[0 if item_config.searched_count == 0 else -1]
-                if rating_values
-                else DEFAULT_RATING
-            )
-
-            if res.score < acceptable_rating:
-                if self.logger:
-                    self.logger.info(
-                        f"""{hilight("[Skip]", "fail")} Rating {hilight(f"{res.conclusion} ({res.score})")} for {listing.title} is below threshold {acceptable_rating}.""",
-                        extra=aimm_event(
-                            "listing_skip",
-                            reason="below_threshold",
-                            listing_id=listing.id,
-                            title=listing.title,
-                            item=item_config.name,
-                            score=res.score,
-                            threshold=acceptable_rating,
-                        ),
-                    )
-                record_evaluation(
-                    EvaluationRecord.from_listing(
-                        listing,
-                        item=item_config.name,
-                        stage=REJECTED,
-                        rating=res.score,
-                        ai_comment=res.comment,
-                        reason=f"rating {res.score} < {acceptable_rating}: {res.comment}",
-                    )
-                )
-                counter.increment(CounterItem.EXCLUDED_LISTING, item_config.name)
-                continue
-            new_listings.append(listing)
-            listing_ratings.append(res)
-
-        p = inflect.engine()
-        if self.logger:
-            self.logger.info(
-                f"""{hilight("[Search]", "succ" if len(new_listings) > 0 else "fail")} {hilight(str(len(new_listings)))} new {p.plural_noun("listing", len(new_listings))} for {item_config.name} {p.plural_verb("is", len(new_listings))} found.""",
-                extra=aimm_event(
-                    "search_summary",
-                    item=item_config.name,
-                    marketplace=marketplace_config.name,
-                    new_count=len(new_listings),
-                ),
-            )
-        if new_listings:
-            counter.increment(
-                CounterItem.NEW_VALIDATED_LISTING, item_config.name, len(new_listings)
-            )
-            for user in users_to_notify:
-                User(self.config.user[user], logger=self.logger).notify(
-                    new_listings, listing_ratings, item_config
-                )
-        time.sleep(5)
+        users = resolve_option("notify", item_config, marketplace_config) or list(self.config.user.keys())
+        temporary = getattr(self, "pipeline_coordinator", None) is None
+        coordinator = self._start_pipeline()
+        run_id = pipeline.begin_run(cache, marketplace_config.name, item_config.name)
+        seen_ids: set[str] = set()
+        seen_content: set[tuple] = set()
+        with review_lock:
+            self._search_active = True
+        try:
+            for listing in marketplace.search(item_config):
+                if get_user_review(listing.marketplace, listing.id, item_config.name):
+                    continue
+                if listing.id in seen_ids or listing.content in seen_content:
+                    continue
+                seen_ids.add(listing.id)
+                seen_content.add(listing.content)
+                prior = find_evaluation(listing.marketplace, listing.id, item_config.name, local_cache=cache)
+                reprocessing = prior is not None and prior.stage == DISCOVERED
+                if not reprocessing and all(User(self.config.user[user], self.logger).notification_status(listing) == NotificationStatus.NOTIFIED for user in users):
+                    continue
+                self._queue_pipeline_listing(listing, item_config, run_id, force=reprocessing, screened=True, marketplace_name=marketplace_config.name)
+            keyboard = getattr(marketplace, "keyboard_monitor", None)
+            paused = lambda: control.is_paused() or (keyboard is not None and keyboard.is_paused())
+            if paused():
+                return
+            pipeline.finish_discovery(cache, run_id)
+            if not paused():
+                cache.set(search_completion_key(marketplace_config.name, item_config.name), time.time(), tag=SEARCH_COMPLETION_TAG)
+        finally:
+            with review_lock:
+                self._search_active = False
+            if temporary:
+                coordinator.wait_for_item(marketplace_config.name, item_config.name)
+                self._resume_completed_pipeline_runs()
+                coordinator.stop()
+                self.pipeline_coordinator = None
 
     def _select_translator(
         self: "MarketplaceMonitor", language: str | None = None
@@ -507,12 +632,17 @@ class MarketplaceMonitor:
                     raise ValueError(
                         f"Cannot determine a schedule for {item_config.name} from configuration file."
                     )
-                scheduled.do(
+                job = scheduled.do(
                     self.search_item,
                     marketplace_config,
                     marketplace,
                     item_config,
                 ).tag(item_config.name)
+                if not start_at_list:
+                    job.next_run = search_next_run(
+                        marketplace_config.name, item_config.name, search_interval, max_search_interval
+                    )
+                    job.aimm_interval_search = True
 
         self.schedule_digests()
 
@@ -699,6 +829,23 @@ class MarketplaceMonitor:
         # Open a new browser page.
         self.load_config_file()
         assert self.config is not None
+        self.load_ai_agents()
+        items = list(self.config.item_targets)
+        if len(items) == 1:
+            count = migrate_cached_discoveries(items[0], local_cache=cache)
+            if count and self.logger:
+                self.logger.info("Migrated %s cached listings to Discovered for processing", count)
+        elif self.logger:
+            self.logger.warning("Cached listing migration skipped: the original search item is ambiguous")
+        self._start_pipeline()
+        # Resume items explicitly returned to Discovered before the restart.
+        for record in iter_evaluations(stage=DISCOVERED):
+            listing = Listing.from_cache(record.url)
+            targets = self.config.item_targets.get(record.item, {})
+            item_config = targets.get(record.marketplace)
+            if listing is not None and item_config is not None:
+                self._queue_pipeline_listing(listing, item_config, None, force=True)
+        self._start_notifier()
         # in the background: a newer release is announced in the log and the web UI
         from .update_check import check_in_background
 
@@ -733,7 +880,10 @@ class MarketplaceMonitor:
             # we could have used schedule.run_all() but we would like to check if
             # configuration file has been changed, if so, clear all jobs and restart
             for job in schedule.get_jobs():
-                job.run()
+                # Interval searches resume from their persisted completion time.
+                # Keep the original startup behavior for fixed-time jobs and digests.
+                if not getattr(job, "aimm_interval_search", False) or job.should_run:
+                    job.run()
                 if self.handle_stop():
                     break
                 # if configuration file has been changed, clear all scheduled jobs and restart
@@ -825,6 +975,13 @@ class MarketplaceMonitor:
 
     def stop_monitor(self: "MarketplaceMonitor") -> None:
         """Stop the monitor."""
+        notifier = getattr(self, "_notifier_thread", None)
+        if notifier is not None:
+            self._notifier_stop.set()
+            notifier.join()
+        coordinator = getattr(self, "pipeline_coordinator", None)
+        if coordinator is not None:
+            coordinator.stop()
         for marketplace in self.active_marketplaces.values():
             marketplace.stop()
         self.playwright.stop()

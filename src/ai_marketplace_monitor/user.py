@@ -9,7 +9,7 @@ from diskcache import Cache  # type: ignore
 from .ai import AIResponse  # type: ignore
 from .channels import Channel
 from .email_notify import EmailNotificationConfig
-from .evaluations import NOTIFIED, EvaluationRecord, record_evaluation
+from .evaluations import MATCHED, EvaluationRecord, record_evaluation
 from .listing import Listing
 from .marketplaces.base import TItemConfig
 from .notification import (
@@ -220,16 +220,15 @@ class User:
                 if force or ns != NotificationStatus.NOTIFIED:
                     self.to_cache(listing, local_cache=local_cache)
                     rated = rating.comment != AIResponse.NOT_EVALUATED
-                    record_evaluation(
-                        EvaluationRecord.from_listing(
-                            listing,
-                            item=item_config.name,
-                            stage=NOTIFIED,
-                            rating=rating.score if rated else None,
-                            ai_comment=rating.comment if rated else "",
-                        ),
-                        local_cache=local_cache,
+                    record = EvaluationRecord.from_listing(
+                        listing,
+                        item=item_config.name,
+                        stage=MATCHED,
+                        rating=rating.score if rated else None,
+                        ai_comment=rating.comment if rated else "",
                     )
+                    record.notification_sent = True
+                    record_evaluation(record, local_cache=local_cache)
 
 
 def send_test_notifications(

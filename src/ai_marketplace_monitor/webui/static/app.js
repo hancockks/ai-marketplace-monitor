@@ -22,6 +22,8 @@
     evalItem: "",
     evalStage: "",
     evalMinRating: "",
+    evalFlagged: false,
+    evalNotified: false,
     evalFilter: "",
     evalSort: { key: "time", desc: true },
     evalRecords: [],
@@ -470,13 +472,16 @@
   // ---------------------------------------------------------------
   // Listings: every listing aimm evaluated, and what it decided
   // ---------------------------------------------------------------
-  const STAGE_LABELS = { notified: "Notified", rejected: "Rejected by AI", excluded: "Excluded" };
+  const STAGE_LABELS = { matched: "Matched", notified: "Notified", rejected: "Rejected by AI", excluded: "Excluded", user_rejected: "Rejected by user", user_deferred: "Deferred by user", price_change: "Price change", price_dropped: "Price change", discovered: "Discovered", ready_ai: "Ready for AI", ai_error: "Error — reprocess" };
+  const REVIEW_LABELS = { wrong_model: "Wrong model / false match", poor_condition: "Poor condition", overpriced: "Overpriced", other: "Other" };
 
   const evalQuery = (withSort = true) => {
     const params = new URLSearchParams();
     if (state.evalItem) params.set("item", state.evalItem);
     if (state.evalStage) params.set("stage", state.evalStage);
     if (state.evalMinRating) params.set("min_rating", state.evalMinRating);
+    if (state.evalFlagged) params.set("flagged", "true");
+    if (state.evalNotified) params.set("notified", "true");
     if (state.evalFilter.trim()) params.set("q", state.evalFilter.trim());
     if (withSort) {
       // the server sorts before it limits the rows, so the order covers every match
@@ -487,7 +492,7 @@
   };
 
   const formatEvalTime = (epoch) =>
-    new Date(epoch * 1000).toLocaleString([], {
+    !epoch ? "Unknown" : new Date(epoch * 1000).toLocaleString([], {
       month: "short",
       day: "numeric",
       hour: "2-digit",
@@ -496,18 +501,34 @@
 
   const renderEvaluations = () => {
     const container = $("#listings");
+    const ranking = state.evalSort.key === "rank";
+    container.classList.toggle("ranking", ranking);
+    const orderButton = $("#eval-user-order");
+    orderButton.classList.toggle("active", ranking);
+    orderButton.setAttribute("aria-pressed", String(ranking));
     const arrow = (key) =>
       state.evalSort.key === key ? (state.evalSort.desc ? " ▾" : " ▴") : "";
+    const flagIcon = (filled) => `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 21V3m0 1h10l-2 3 2 3H5" fill="${filled ? "currentColor" : "none"}" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+    const rankButton = (move, index, rank) => {
+      const up = move === "top" || move.startsWith("-");
+      const end = move === "top" || move === "bottom";
+      const action = end ? `Move to ${move}` : `Move ${up ? "up" : "down"} ${Math.abs(Number(move))} ${Math.abs(Number(move)) === 1 ? "position" : "positions"}`;
+      const label = end ? (up ? "Top" : "Bottom") : String(Math.abs(Number(move)));
+      return `<button class="eval-rank-move" data-index="${index}" data-move="${move}" aria-label="${action} in your overall order" title="${action} in your overall order" ${rank === 1 && up ? "disabled" : ""}><span class="eval-rank-arrow" aria-hidden="true">${up ? "↑" : "↓"}</span>${label}</button>`;
+    };
     const header =
       `<div class="eval-row eval-head">` +
+      `<button class="eval-sort eval-flag-sort" data-sort="flagged" title="Sort by flag" aria-label="Sort by flag">${flagIcon(false)}${arrow("flagged")}</button>` +
       `<button class="eval-sort" data-sort="time">Time${arrow("time")}</button>` +
       `<span>Item</span><span>Listing</span><span>Price</span>` +
       `<button class="eval-sort" data-sort="rating">Rating${arrow("rating")}</button>` +
       `<span>Decision</span></div>`;
     const rows = state.evalRecords
-      .map((r) => {
+      .map((r, index) => {
         const stage = STAGE_LABELS[r.stage] ? r.stage : "excluded";
-        const why = r.reason || (r.ai_comment ? `AI: ${r.ai_comment}` : "");
+        const review = r.review_reason ? `Your review: ${REVIEW_LABELS[r.review_reason] || r.review_reason}${r.review_note ? ` — ${r.review_note}` : ""}${r.review_price ? ` (reviewed at ${r.review_price})` : ""}` : "";
+        const aiWhy = r.ai_comment ? `AI: ${r.ai_comment}` : r.reason || "";
+        const why = [review, aiWhy].filter(Boolean).join(" | ");
         const rating =
           r.rating == null
             ? `<span class="eval-rating none" title="Not rated by AI">–</span>`
@@ -516,15 +537,25 @@
           ? `<a href="${esc(r.url)}" target="_blank" rel="noopener">${esc(r.title || r.id)}</a>`
           : esc(r.title || r.id);
         return (
-          `<div class="eval-row stage-${esc(stage)}">` +
-          `<span class="eval-time" title="${esc(new Date(r.time * 1000).toLocaleString())}">${esc(formatEvalTime(r.time))}</span>` +
+          `<div class="eval-row stage-${esc(stage)}${ranking ? " rank-row" : ""}" ${ranking ? `draggable="true" data-index="${index}"` : ""}>` +
+          `<button class="eval-flag" data-index="${index}" aria-pressed="${r.user_flagged ? "true" : "false"}" aria-label="${r.user_flagged ? "Remove flag" : "Flag listing"}" title="${r.user_flagged ? "Remove flag" : "Flag listing"}">${flagIcon(r.user_flagged)}</button>` +
+          (ranking ? `<span class="eval-rank-buttons" role="group" aria-label="Move in your overall ranking"><span class="eval-rank-label" title="Drag this row to reorder">⋮⋮ #${esc(r.user_rank)}</span>${["top", "bottom", "-10", "+10", "-5", "+5", "-1", "+1"].map(move => rankButton(move, index, r.user_rank)).join("")}</span>` : "") +
+          `<span class="eval-time" title="${esc(r.time ? new Date(r.time * 1000).toLocaleString() : "Discovery time not recorded")}">${esc(formatEvalTime(r.time))}</span>` +
           `<span class="eval-item" title="${esc(r.item)}">${esc(r.item)}</span>` +
           `<span class="eval-title">${title}` +
-          (why ? `<span class="eval-reason" title="${esc(why)}">${esc(why)}</span>` : "") +
+          (review ? `<span class="eval-reason" title="${esc(review)}">${esc(review)}</span>` : "") +
+          (aiWhy ? `<span class="eval-reason" title="${esc(aiWhy)}">${esc(aiWhy)}</span>` : "") +
+          (r.user_note ? `<span class="eval-user-note" title="${esc(r.user_note)}">Note: ${esc(r.user_note)}</span>` : "") +
           `</span>` +
           `<span class="eval-price">${esc(r.price || "")}</span>` +
           rating +
-          `<span class="eval-stage stage-${esc(stage)}" title="${esc(why || STAGE_LABELS[stage])}">${esc(STAGE_LABELS[stage])}</span>` +
+          `<span class="eval-review"><span class="eval-stage stage-${esc(stage)}" title="${esc(why || STAGE_LABELS[stage])}">${esc(STAGE_LABELS[stage])}</span>` +
+          (r.notification_sent ? `<span class="eval-notified" role="img" aria-label="Notification sent" title="Notification sent"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="m4 7 8 6 8-6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></span>` : "") +
+          (r.review_reason ? `<button class="eval-undo" data-index="${index}">Undo review</button>${r.stage === "price_change" ? `<button class="eval-defer" data-index="${index}">Defer again</button>` : ""}` :
+            `<button class="eval-reject" data-index="${index}">Reject</button><button class="eval-defer" data-index="${index}">Defer</button>`) +
+          `<button class="eval-note" data-index="${index}">${r.user_note ? "Edit note" : "Add note"}</button>` +
+          `<button class="eval-reprocess" data-index="${index}" title="Mark Discovered and queue for reprocessing">Reprocess</button>` +
+          `</span>` +
           `</div>`
         );
       })
@@ -562,7 +593,14 @@
       const params = evalQuery();
       params.set("limit", "500");
       const res = await api(`/api/evaluations?${params.toString()}`);
-      if (seq !== evalRequestSeq || !res.ok) return;
+      if (seq !== evalRequestSeq) return;
+      if (!res.ok) {
+        state.evalRecords = [];
+        state.evalTotal = 0;
+        const hint = res.status === 400 ? " The running monitor may need a restart to support this filter." : "";
+        $("#listings").innerHTML = `<div class="eval-empty">Could not load listings (HTTP ${esc(res.status)}).${esc(hint)}</div>`;
+        return;
+      }
       const data = await res.json();
       if (seq !== evalRequestSeq) return;
       state.evalRecords = data.records || [];
@@ -577,7 +615,7 @@
   const showView = (view) => {
     state.view = view === "listings" ? "listings" : "logs";
     const listings = state.view === "listings";
-    $$(".view-switch .chip").forEach((b) => {
+    $$(".view-switch [data-view]").forEach((b) => {
       const active = b.dataset.view === state.view;
       b.classList.toggle("active", active);
       b.setAttribute("aria-selected", active ? "true" : "false");
@@ -585,6 +623,7 @@
     $("#logs-controls").hidden = listings;
     $("#logs").hidden = listings;
     $("#listings-controls").hidden = !listings;
+    $("#eval-user-order").hidden = !listings;
     $("#listings").hidden = !listings;
     try {
       localStorage.setItem("aimm.logsView", state.view);
@@ -599,11 +638,138 @@
     }
   };
 
-  $$(".view-switch .chip").forEach((btn) => {
+  $$(".view-switch [data-view]").forEach((btn) => {
     btn.addEventListener("click", () => showView(btn.dataset.view));
   });
 
-  $("#listings").addEventListener("click", (e) => {
+  const rankIdentity = (r) => ({ marketplace: r.marketplace, listing_id: r.id, item: r.item });
+  const moveRank = async (source, target, position) => {
+    if (!source || !target) return;
+    try {
+      const res = await api("/api/evaluations/rank", { method: "POST", body: JSON.stringify({ source, target: rankIdentity(target), position }) });
+      if (!res.ok) throw new Error(`Order could not be saved (${res.status}).`);
+      await loadEvaluations();
+    } catch (err) { window.alert(err.message || "Order could not be saved."); }
+  };
+  $("#eval-user-order").addEventListener("click", () => {
+    state.evalSort = { key: "rank", desc: false };
+    loadEvaluations();
+  });
+  $("#listings").addEventListener("dragstart", (e) => {
+    if (e.target.closest("button, a")) { e.preventDefault(); return; }
+    const row = e.target.closest(".rank-row");
+    const r = row && state.evalRecords[Number(row.dataset.index)];
+    if (!r) { e.preventDefault(); return; }
+    e.dataTransfer.setData("text/plain", JSON.stringify(rankIdentity(r)));
+    e.dataTransfer.effectAllowed = "move";
+    row.classList.add("rank-dragging");
+  });
+  $("#listings").addEventListener("dragend", (e) => e.target.closest(".rank-row")?.classList.remove("rank-dragging"));
+  $("#listings").addEventListener("dragover", (e) => { if (e.target.closest(".rank-row")) { e.preventDefault(); e.dataTransfer.dropEffect = "move"; } });
+  $("#listings").addEventListener("drop", (e) => {
+    const row = e.target.closest(".rank-row");
+    if (!row) return;
+    e.preventDefault();
+    try {
+      const source = JSON.parse(e.dataTransfer.getData("text/plain"));
+      const target = state.evalRecords[Number(row.dataset.index)];
+      const position = e.clientY < row.getBoundingClientRect().top + row.offsetHeight / 2 ? "before" : "after";
+      moveRank(source, target, position);
+    } catch (_) { /* Ignore drops from outside the list. */ }
+  });
+
+  const saveReview = async (r, reason, note = "", decision = "rejected") => {
+    if (!r) return false;
+    try {
+      const res = await api("/api/evaluations/review", { method: "POST", body: JSON.stringify({ marketplace: r.marketplace, listing_id: r.id, item: r.item, reason, note, decision }) });
+      if (!res.ok) throw new Error(`Review could not be saved (${res.status}).`);
+      await loadEvaluations();
+      return true;
+    } catch (err) { window.alert(err.message || "Review could not be saved."); return false; }
+  };
+  let rejectionTarget = null;
+  let reviewDecision = "rejected";
+  const rejectDialog = $("#reject-dialog");
+  $("#reject-cancel").addEventListener("click", () => rejectDialog.close());
+  $("#reject-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const target = rejectionTarget;
+    if (!target) return;
+    const btn = $("#reject-confirm");
+    btn.disabled = true;
+    try {
+      if (await saveReview(target, $("#reject-reason").value, $("#reject-note").value, reviewDecision)) rejectDialog.close();
+    } finally { btn.disabled = false; }
+  });
+  $("#listings").addEventListener("click", async (e) => {
+    const move = e.target.closest(".eval-rank-move");
+    if (move) {
+      const index = Number(move.dataset.index);
+      const r = state.evalRecords[index];
+      if (!r) return;
+      move.disabled = true;
+      try {
+        const res = await api("/api/evaluations/rank/move", { method: "POST", body: JSON.stringify({ ...rankIdentity(r), move: move.dataset.move }) });
+        if (!res.ok) throw new Error(`Order could not be saved (${res.status}).`);
+        await loadEvaluations();
+      } catch (err) { window.alert(err.message || "Order could not be saved."); }
+      finally { move.disabled = false; }
+      return;
+    }
+    const reviewButton = e.target.closest(".eval-reject, .eval-defer");
+    if (reviewButton) {
+      const r = state.evalRecords[Number(reviewButton.dataset.index)];
+      if (!r) return;
+      rejectionTarget = r;
+      reviewDecision = reviewButton.classList.contains("eval-defer") ? "deferred" : "rejected";
+      const verb = reviewDecision === "deferred" ? "Defer" : "Reject";
+      $("#reject-dialog-title").textContent = `${verb} listing`;
+      $("#reject-confirm").textContent = `${verb} listing`;
+      $("#reject-listing-name").textContent = r.title || r.id;
+      $("#reject-reason").value = r.review_reason || "";
+      $("#reject-note").value = r.review_note || "";
+      rejectDialog.showModal();
+      return;
+    }
+    const reprocess = e.target.closest(".eval-reprocess");
+    if (reprocess) {
+      const r = state.evalRecords[Number(reprocess.dataset.index)];
+      if (!r) return;
+      reprocess.disabled = true;
+      try {
+        const res = await api("/api/evaluations/reprocess", { method: "POST", body: JSON.stringify(rankIdentity(r)) });
+        if (!res.ok) throw new Error(`Listing could not be marked Discovered (${res.status}).`);
+        await loadEvaluations();
+      } catch (err) { window.alert(err.message || "Listing could not be marked Discovered."); }
+      finally { reprocess.disabled = false; }
+      return;
+    }
+    const flag = e.target.closest(".eval-flag");
+    if (flag) {
+      const r = state.evalRecords[Number(flag.dataset.index)];
+      if (!r) return;
+      try {
+        const res = await api("/api/evaluations/flag", { method: "POST", body: JSON.stringify({ ...rankIdentity(r), flagged: !r.user_flagged }) });
+        if (!res.ok) throw new Error(`Flag could not be saved (${res.status}).`);
+        await loadEvaluations();
+      } catch (err) { window.alert(err.message || "Flag could not be saved."); }
+      return;
+    }
+    const noteButton = e.target.closest(".eval-note");
+    if (noteButton) {
+      const r = state.evalRecords[Number(noteButton.dataset.index)];
+      if (!r) return;
+      const note = window.prompt("Listing note (clear the text to remove it):", r.user_note || "");
+      if (note === null) return;
+      try {
+        const res = await api("/api/evaluations/note", { method: "POST", body: JSON.stringify({ marketplace: r.marketplace, listing_id: r.id, item: r.item, note }) });
+        if (!res.ok) throw new Error(`Note could not be saved (${res.status}).`);
+        await loadEvaluations();
+      } catch (err) { window.alert(err.message || "Note could not be saved."); }
+      return;
+    }
+    const undo = e.target.closest(".eval-undo");
+    if (undo) { saveReview(state.evalRecords[Number(undo.dataset.index)], null); return; }
     const btn = e.target.closest(".eval-sort");
     if (!btn) return;
     const key = btn.dataset.sort;
@@ -621,6 +787,15 @@
       state[key] = e.target.value;
       loadEvaluations();
     });
+  });
+
+  $("#eval-flagged").addEventListener("change", (e) => {
+    state.evalFlagged = e.target.checked;
+    loadEvaluations();
+  });
+  $("#eval-notified").addEventListener("change", (e) => {
+    state.evalNotified = e.target.checked;
+    loadEvaluations();
   });
 
   let evalFilterTimer = null;

@@ -4,6 +4,8 @@ import datetime
 import re
 from dataclasses import asdict
 from logging import Logger
+
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 from typing import TYPE_CHECKING, Any, List, Tuple, cast
 
 from rich.pretty import pretty_repr
@@ -381,17 +383,24 @@ class FacebookItemPage(WebPage):
             see_more_buttons = self.page.locator(
                 f'div[role="button"]:has(span:text("{self.translator("See more")}"))'
             )
-            # wait briefly for "See more" buttons to appear in the DOM
-            see_more_buttons.first.wait_for(state="visible", timeout=8000)
-            for i in range(see_more_buttons.count()):
+            try:
+                see_more_buttons.first.wait_for(state="visible", timeout=500)
+            except PlaywrightTimeoutError:
+                if self.logger:
+                    self.logger.info("[Retrieve] No visible See more button within 500 ms.")
+                return
+            count = see_more_buttons.count()
+            for i in range(count):
                 see_more_buttons.nth(i).click(timeout=2000)
             # allow the DOM to update after clicking
             self.page.wait_for_timeout(500)
+            if self.logger:
+                self.logger.info(f"[Retrieve] Clicked {count} See more button(s).")
         except KeyboardInterrupt:
             raise
         except Exception as e:
             if self.logger:
-                self.logger.debug(f"{hilight('[Retrieve]', 'fail')} See more expansion: {e}")
+                self.logger.warning(f"[Retrieve] See more expansion failed: {e}")
 
     def parse(self: "FacebookItemPage", post_url: str) -> Listing:
         if not self.verify_layout():
@@ -653,6 +662,45 @@ class FacebookFlexItemPage(FacebookRegularItemPage):
             if self.logger:
                 self.logger.debug(f"{hilight('[Retrieve]', 'fail')} {e}")
             return ""
+
+
+class FacebookNoConditionItemPage(FacebookFlexItemPage):
+    """Ordinary item pages that have Details but no Condition attribute."""
+
+    def _details_heading(self: "FacebookNoConditionItemPage") -> "ElementHandle | None":
+        return self.page.query_selector(f'h2:has(span:text-is("{self.translator("Details")}"))')
+
+    def verify_layout(self: "FacebookNoConditionItemPage") -> bool:
+        return (
+            len(self.page.query_selector_all("h1")) > 0
+            and self._details_heading() is not None
+            and self.page.locator('a[href*="/marketplace/profile"]').count() > 0
+            and self.page.locator(f'span:text-is("{self.translator("Condition")}")').count() == 0
+        )
+
+    def get_condition(self: "FacebookNoConditionItemPage") -> str:
+        return self.translator("**unspecified**")
+
+    def get_description(self: "FacebookNoConditionItemPage") -> str:
+        heading = self._details_heading()
+        if heading is None:
+            return ""
+        return heading.evaluate(
+            """(heading, locationLabel) => {
+              let node = heading;
+              for (let i = 0; i < 16 && node; i++, node = node.parentElement) {
+                const sibling = node.nextElementSibling;
+                if (!sibling) continue;
+                for (const span of sibling.querySelectorAll('[dir="auto"]')) {
+                  if (span.closest('a, button, [role="button"], [aria-hidden="true"]')) continue;
+                  const text = (span.innerText || '').trim();
+                  if (text && !text.includes(locationLabel)) return text;
+                }
+              }
+              return '';
+            }""",
+            self.translator("Location is approximate"),
+        )
 
 
 class FacebookRentalItemPage(FacebookRegularItemPage):
@@ -998,6 +1046,7 @@ def parse_listing(
         # pages, where it may pick up a wrong description; if Regular finds none, Flex is next
         FacebookRegularItemPage,
         FacebookFlexItemPage,
+        FacebookNoConditionItemPage,
     ]
 
     # a layout that matches but fails to extract a description is kept only as a

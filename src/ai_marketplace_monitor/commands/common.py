@@ -129,6 +129,11 @@ def setup_logging(
         log_broadcast_handler.setLevel(level)
         log_handlers.append(log_broadcast_handler)
 
+    from ..logging_redaction import SecretRedactionFilter
+
+    for handler in log_handlers:
+        handler.addFilter(SecretRedactionFilter())
+
     logging.basicConfig(
         level="DEBUG",
         format="%(message)s",

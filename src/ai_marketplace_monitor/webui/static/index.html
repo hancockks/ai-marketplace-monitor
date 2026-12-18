@@ -6,7 +6,7 @@
   <title>AI Marketplace Monitor</title>
   <link rel="stylesheet" href="/static/vendor/codemirror.css" />
   <link rel="stylesheet" href="/static/vendor/dialog.css" />
-  <link rel="stylesheet" href="/static/app.css" />
+  <link rel="stylesheet" href="/static/app.css?v=20261212-1" />
   <link rel="icon" href="data:," />
 </head>
 <body>
@@ -46,6 +46,7 @@
     </div>
 
     <main class="main">
+      <div class="left-pane">
       <section class="editor-pane">
         <div class="editor-toolbar">
           <div class="add-dropdown" id="add-dropdown">
@@ -83,11 +84,15 @@
         <div id="chat-hint" class="chat-hint" hidden>Pick an option above.</div>
       </section>
 
+      </div>
       <section class="logs-pane">
         <div class="logs-toolbar">
-          <div class="view-switch" role="tablist" aria-label="Show">
+          <div class="view-switch">
+            <div class="view-tabs" role="tablist" aria-label="Show">
             <button data-view="logs" class="chip active" role="tab" aria-selected="true">Logs</button>
             <button data-view="listings" class="chip" role="tab" aria-selected="false" title="Every listing aimm evaluated, and what it decided">Listings</button>
+            </div>
+            <button id="eval-user-order" class="chip" aria-pressed="false" title="Sort and reorder listings by your preference" hidden>Ranked</button>
           </div>
           <div id="logs-controls" class="toolbar-group">
             <div class="level-chips">
@@ -104,9 +109,21 @@
             <select id="eval-item" title="Filter by item"><option value="">Any item</option></select>
             <select id="eval-stage" title="Filter by decision">
               <option value="">Any decision</option>
-              <option value="notified">Notified</option>
-              <option value="rejected">Rejected by AI</option>
-              <option value="excluded">Excluded</option>
+              <optgroup label="Terminal outcomes">
+                <option value="matched">Matched</option>
+                <option value="rejected">Rejected by AI</option>
+                <option value="excluded">Excluded by rules</option>
+                <option value="user_rejected">Rejected by user</option>
+                <option value="user_deferred">Deferred by user</option>
+                <option value="ai_error">Error — reprocess</option>
+              </optgroup>
+              <optgroup label="Needs attention">
+                <option value="price_change">Price change</option>
+              </optgroup>
+              <optgroup label="Processing">
+                <option value="discovered">Discovered</option>
+                <option value="ready_ai">Ready for AI</option>
+              </optgroup>
             </select>
             <select id="eval-rating" title="Minimum AI rating">
               <option value="">Any rating</option>
@@ -114,6 +131,8 @@
               <option value="4">≥ 4</option>
               <option value="5">= 5</option>
             </select>
+            <label class="autoscroll"><input id="eval-flagged" type="checkbox" /> Flagged only</label>
+            <label class="autoscroll"><input id="eval-notified" type="checkbox" /> Notified only</label>
             <input id="eval-filter" class="text-filter" type="search" placeholder="Text filter…" />
             <button id="eval-export" class="chip" title="Download the listings shown as CSV">⬇ CSV</button>
           </div>
@@ -215,6 +234,27 @@
     </div>
   </div>
 
+  <dialog id="reject-dialog" aria-labelledby="reject-dialog-title">
+    <form id="reject-form">
+      <h3 id="reject-dialog-title">Reject listing</h3>
+      <p id="reject-listing-name"></p>
+      <label for="reject-reason">Reason</label>
+      <select id="reject-reason" required>
+        <option value="">Choose a reason…</option>
+        <option value="wrong_model">Wrong model / false match</option>
+        <option value="poor_condition">Poor condition</option>
+        <option value="overpriced">Overpriced</option>
+        <option value="other">Other</option>
+      </select>
+      <label for="reject-note">Note (optional)</label>
+      <textarea id="reject-note" maxlength="500" rows="3"></textarea>
+      <div class="reject-actions">
+        <button type="button" id="reject-cancel">Cancel</button>
+        <button type="submit" id="reject-confirm">Reject listing</button>
+      </div>
+    </form>
+  </dialog>
+
   <!--
     Load the vendored toml-edit-js (Rust→WASM port of toml_edit).
     Initializes once and exposes parse/edit/stringify on window.tomlEdit
@@ -235,6 +275,6 @@
     })();
   </script>
   <script src="/static/vendor/codemirror.js"></script>
-  <script src="/static/app.js"></script>
+  <script src="/static/app.js?v=20261212-1"></script>
 </body>
 </html>

@@ -168,6 +168,8 @@ class Config(Generic[TAIConfig, TItemConfig, TMarketplaceConfig]):
     ) -> None:
         # merge_dicts mutates nested dicts in place, so work on copies
         config = merge_dicts([copy.deepcopy(system), copy.deepcopy(user)])
+        from .logging_redaction import register_config_secrets
+        register_config_secrets(config)
 
         self.validate_sections(config, partial=partial)
         self.get_translator_config(config)
@@ -186,6 +188,7 @@ class Config(Generic[TAIConfig, TItemConfig, TMarketplaceConfig]):
         self.expand_notifications(logger)
         self.expand_regions()
         self.validate_items()
+        register_config_secrets(self)
 
     def get_translator_config(self: "Config", config: Dict[str, Any]) -> None:
         if not isinstance(config.get("translation", {}), dict):

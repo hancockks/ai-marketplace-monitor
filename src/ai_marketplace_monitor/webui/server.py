@@ -25,6 +25,7 @@ from typing import Any, Awaitable, Callable, Dict, List
 from urllib.parse import urlparse
 
 import uvicorn
+import tomlkit
 from fastapi import (
     Cookie,
     Depends,
@@ -37,6 +38,7 @@ from fastapi import (
     WebSocketDisconnect,
 )
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from pydantic import BaseModel, Field
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
@@ -49,7 +51,9 @@ from ..configure.flow import (
 )
 from ..configure.ui import JsonSetupUI, SetupClosedError
 from ..control import control
-from ..evaluations import SORT_KEYS, STAGES, filter_evaluations, iter_evaluations
+from ..evaluations import (DISCOVERED, SORT_KEYS, STAGES, REVIEW_REASONS, clear_user_review, display_user_review,
+                           filter_evaluations, find_evaluation, get_user_review, iter_evaluations, move_user_rank, move_user_rank_by, record_evaluation,
+                           review_lock, set_user_flag, set_user_note, set_user_review, update_evaluation, user_ordered_records)
 from ..update_check import (
     can_restart,
     check,
@@ -93,6 +97,45 @@ from .proxy_auth import (
     ProxyAuthError,
     webui_auth_mode,
 )
+
+class RankIdentity(BaseModel):
+    marketplace: str = Field(min_length=1, max_length=100)
+    listing_id: str = Field(min_length=1, max_length=100)
+    item: str = Field(min_length=1, max_length=200)
+
+
+class RankRequest(BaseModel):
+    source: RankIdentity
+    target: RankIdentity
+    position: str
+
+
+class RankMoveRequest(RankIdentity):
+    move: str
+
+
+class FlagRequest(BaseModel):
+    marketplace: str = Field(min_length=1, max_length=100)
+    listing_id: str = Field(min_length=1, max_length=100)
+    item: str = Field(min_length=1, max_length=200)
+    flagged: bool
+
+
+class NoteRequest(BaseModel):
+    marketplace: str = Field(min_length=1, max_length=100)
+    listing_id: str = Field(min_length=1, max_length=100)
+    item: str = Field(min_length=1, max_length=200)
+    note: str = Field(default="", max_length=2000)
+
+
+class ReviewRequest(BaseModel):
+    marketplace: str = Field(min_length=1, max_length=100)
+    listing_id: str = Field(min_length=1, max_length=100)
+    item: str = Field(min_length=1, max_length=200)
+    reason: str | None = None
+    note: str = Field(default="", max_length=500)
+    decision: str = "rejected"
+
 
 # Ensure the vendored toml-edit-js WASM bundle is served with the right
 # Content-Type. Python's mimetypes module learned .wasm in 3.10 but
@@ -997,6 +1040,105 @@ def create_app(
             raise HTTPException(status_code=400, detail="order must be desc or asc")
         return order == "desc"
 
+    def all_evaluation_records() -> List[Any]:
+        return list(iter_evaluations(local_cache=cache))
+
+    def find_or_materialize(marketplace: str, listing_id: str, item: str) -> Any:
+        record = find_evaluation(marketplace, listing_id, item, local_cache=cache)
+        if record is not None:
+            return record
+        for candidate in all_evaluation_records():
+            if (candidate.marketplace, candidate.id, candidate.item) == (marketplace, listing_id, item):
+                # Only a deliberate user action persists the synthetic no-decision row.
+                candidate.time = time.time()
+                record_evaluation(candidate, local_cache=cache)
+                return candidate
+        return None
+
+    @app.post("/api/evaluations/review")
+    def review_listing(body: ReviewRequest, _: str = Depends(require_session),
+                       __: None = Depends(require_csrf)) -> Dict[str, Any]:
+        record = find_or_materialize(body.marketplace, body.listing_id, body.item)
+        if record is None:
+            raise HTTPException(status_code=404, detail="Listing not found")
+        if body.reason is None:
+            clear_user_review(body.marketplace, body.listing_id, body.item, local_cache=cache)
+        elif body.reason not in REVIEW_REASONS or body.decision not in {"rejected", "deferred"}:
+            raise HTTPException(status_code=400, detail="Invalid review reason or decision")
+        else:
+            set_user_review(record, body.reason, body.note.strip(), decision=body.decision, local_cache=cache)
+        return {"ok": True}
+
+    @app.post("/api/evaluations/reprocess")
+    def mark_for_reprocessing(body: RankIdentity, _: str = Depends(require_session),
+                              __: None = Depends(require_csrf)) -> Dict[str, Any]:
+        with review_lock:
+            record = find_or_materialize(body.marketplace, body.listing_id, body.item)
+            if record is None:
+                raise HTTPException(status_code=404, detail="Listing not found")
+            with cache.transact():
+                prior_review = get_user_review(body.marketplace, body.listing_id, body.item, local_cache=cache)
+                if prior_review:
+                    cache.set(("review-history", body.marketplace, body.listing_id, body.item, time.time_ns()),
+                              prior_review, tag="review-history")
+                updated = update_evaluation(body.marketplace, body.listing_id, body.item,
+                                            stage=DISCOVERED, local_cache=cache)
+                if updated is None:
+                    raise HTTPException(status_code=500, detail="Could not update the listing")
+                clear_user_review(body.marketplace, body.listing_id, body.item, local_cache=cache)
+                from ..listing import Listing
+                from .. import pipeline
+                listing = Listing.from_cache(record.url, local_cache=cache)
+                if listing is not None and not pipeline.enqueue(cache, listing, body.item, None, force=True):
+                    raise HTTPException(status_code=409, detail="This listing is already being processed")
+        return {"ok": True, "stage": DISCOVERED}
+
+    @app.post("/api/evaluations/flag")
+    def flag_listing(body: FlagRequest, _: str = Depends(require_session),
+                     __: None = Depends(require_csrf)) -> Dict[str, Any]:
+        record = find_or_materialize(body.marketplace, body.listing_id, body.item)
+        if record is None:
+            raise HTTPException(status_code=404, detail="Listing not found")
+        set_user_flag(body.marketplace, body.listing_id, body.item, body.flagged, local_cache=cache)
+        return {"ok": True}
+
+    @app.post("/api/evaluations/note")
+    def save_listing_note(body: NoteRequest, _: str = Depends(require_session),
+                          __: None = Depends(require_csrf)) -> Dict[str, Any]:
+        record = find_or_materialize(body.marketplace, body.listing_id, body.item)
+        if record is None:
+            raise HTTPException(status_code=404, detail="Listing not found")
+        set_user_note(body.marketplace, body.listing_id, body.item, body.note.strip(), local_cache=cache)
+        return {"ok": True}
+
+    @app.post("/api/evaluations/rank")
+    def rank_listing(body: RankRequest, _: str = Depends(require_session),
+                     __: None = Depends(require_csrf)) -> Dict[str, Any]:
+        source = (body.source.marketplace, body.source.listing_id, body.source.item)
+        target = (body.target.marketplace, body.target.listing_id, body.target.item)
+        try:
+            # A ranking action can involve cached listings without evaluation rows.
+            if find_or_materialize(*source) is None or find_or_materialize(*target) is None:
+                raise KeyError("Listing not found")
+            move_user_rank(source, target, body.position, local_cache=cache,
+                           additional_records=all_evaluation_records())
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Listing not found") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ok": True}
+
+    @app.post("/api/evaluations/rank/move")
+    def move_listing_rank(body: RankMoveRequest, _: str = Depends(require_session),
+                          __: None = Depends(require_csrf)) -> Dict[str, Any]:
+        try:
+            move_user_rank_by((body.marketplace, body.listing_id, body.item), body.move, local_cache=cache)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Listing not found") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ok": True}
+
     # Sync defs, like the CSV export above: the cache scan runs in a threadpool.
     @app.get("/api/evaluations")
     def get_evaluations(
@@ -1005,6 +1147,8 @@ def create_app(
         since: float | None = None,
         min_rating: int | None = None,
         q: str | None = None,
+        flagged: bool | None = None,
+        notified: bool | None = None,
         sort: str = "time",
         order: str = "desc",
         limit: int = 500,
@@ -1012,7 +1156,10 @@ def create_app(
     ) -> Dict[str, Any]:
         stage = check_stage(stage)
         descending = check_sort(sort, order)
-        records = list(iter_evaluations(local_cache=cache))
+        records = user_ordered_records(
+            (display_user_review(r, local_cache=cache) for r in all_evaluation_records()),
+            local_cache=cache,
+        )
         # sorted before the limit, so "highest rated" means across all matches
         matched = filter_evaluations(
             records,
@@ -1021,6 +1168,8 @@ def create_app(
             stage=stage,
             min_rating=min_rating,
             text=q,
+            flagged=flagged,
+            notified=notified,
             sort=sort,
             descending=descending,
         )
@@ -1038,6 +1187,8 @@ def create_app(
         since: float | None = None,
         min_rating: int | None = None,
         q: str | None = None,
+        flagged: bool | None = None,
+        notified: bool | None = None,
         sort: str = "time",
         order: str = "desc",
         _: str = Depends(require_session),
@@ -1045,12 +1196,17 @@ def create_app(
         stage = check_stage(stage)
         descending = check_sort(sort, order)
         matched = filter_evaluations(
-            iter_evaluations(local_cache=cache),
+            user_ordered_records(
+                (display_user_review(r, local_cache=cache) for r in all_evaluation_records()),
+                local_cache=cache,
+            ),
             since=since,
             item=item or None,
             stage=stage,
             min_rating=min_rating,
             text=q,
+            flagged=flagged,
+            notified=notified,
             sort=sort,
             descending=descending,
         )

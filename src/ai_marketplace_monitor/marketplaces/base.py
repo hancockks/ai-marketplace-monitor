@@ -1140,7 +1140,7 @@ class Marketplace(Generic[TMarketplaceConfig, TItemConfig]):
                 self.logger.info(
                     f"""{hilight("[Skip]", "fail")} Exclude {hilight(item.title)} {hilight("without required title keywords", "fail")}."""
                 )
-            return f"missing required title keywords: {', '.join(title_keywords)}"
+            return "No required keyword found in the title"
 
         # if the return description does not contain any of the search keywords
         keywords = item_config.keywords
@@ -1155,7 +1155,7 @@ class Marketplace(Generic[TMarketplaceConfig, TItemConfig]):
                 self.logger.info(
                     f"""{hilight("[Skip]", "fail")} Exclude {hilight(item.title)} {hilight("without required keywords", "fail")} in title and description."""
                 )
-            return f"missing required keywords: {', '.join(keywords)}"
+            return "No required keyword found in the listing"
 
         # get locations from either marketplace config or item config
         allowed_locations = resolve_option("seller_locations", item_config, self.config) or []

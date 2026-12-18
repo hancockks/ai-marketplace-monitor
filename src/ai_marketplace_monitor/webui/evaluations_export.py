@@ -14,8 +14,16 @@ EVALUATION_CSV_COLUMNS: List[str] = [
     "marketplace",
     "stage",
     "rating",
+    "user_rank",
+    "user_flagged",
+    "notification_sent",
     "reason",
     "ai_comment",
+    "review_reason",
+    "review_note",
+    "user_note",
+    "review_price",
+    "ai_stage",
     "title",
     "price",
     "location",
@@ -32,7 +40,7 @@ def evaluation_to_row(record: EvaluationRecord) -> Dict[str, str]:
     """One CSV row, with the time in local time."""
     values = record.to_dict()
     row = {key: "" if value is None else str(value) for key, value in values.items()}
-    row["time"] = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(record.time))
+    row["time"] = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(record.time)) if record.time else ""
     return row
 
 
